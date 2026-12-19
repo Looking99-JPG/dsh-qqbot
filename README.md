@@ -1,3 +1,6 @@
+> **本仓库是个人 fork**：`main` 已同步上游最新源码，并额外附带 `patches/`（脱敏后的本机定制实现，覆盖已安装插件的 `lib/` 文件）与 `apply.mjs`。
+> 定制部分不是上游官方功能，详见 [patches/README.md](./patches/README.md)；上游官方文档见下。
+
 <div align="center">
 
 <img width="120" src="https://img.shields.io/badge/🤖-QQ_Bot-blue?style=for-the-badge" alt="QQ Bot" />

@@ -1,0 +1,746 @@
+import { ARCHIVED_SESSION_NOTICE } from "../shared/session-notice.js";
+import { chunkMarkdownText } from "./chunker.js";
+import { traceInbound } from "./inbound-trace.js";
+import { layerTrace } from "./inbound.js";
+import { splitForHuman, humanizeDelayMs, sleep, stripMetaNarration } from "./humanize.js";
+import { OutboundBuffer } from "./outbound-buffer.js";
+import { formatToolResult } from "./tool-presenter.js";
+import { QqInputRegistry } from "./qq-input-origin.js";
+import { TurnTracker } from "./turn-tracker.js";
+import { parseEvent, extractTurnError, } from "./events.js";
+import { botLine } from "../features/home-store.js";
+import { settleOwe } from "./profile-inject.js";
+import { logShape } from "./mood.js";
+import { noteCandidate } from "./quip.js";
+import { scrubAiTells } from "../features/anti-ai.js";
+import { resolveMentions } from "./mention.js";
+import { guardOutbound, logSwallowed, stripMetaPlan, isSkipOnly, stripStrayAt } from "./outbound-guard.mjs";
+import { proactiveStopGate, isStopGateReason } from "./proactive-stop-gate.mjs";
+import { proactiveFallbackText, analysisBlocksText, rememberProactiveTarget, proactiveMentionTarget } from "../features/proactive.js";
+import { staleCount, clearTrigger } from "./local-pace.js";
+import { wrapBot } from "./bot-timeout.js";
+import { ungroundedClaims, noteNumMark } from "./num-mark.js";
+import { appendFileSync, readFileSync, statSync } from "node:fs";
+import { takeThinkStart, hasThinkStartedAt, sentCountOf, noteLastSay, bumpSentCount, readStale, clearStale, staleAllOf, setStaleAll, readRefPrefix, setRefPrefix, clearRefPrefix, isProactiveRecord, markProactiveSpoke, proactiveTargetIdOf, agentOf, sessionIdOf, isProactivePromptSource } from "./inbound-session-record.mjs";
+import { peekInjectedTextByKey, consumeImgGuard, takeThinkFloor } from "./inbound-runtime-state.mjs";
+const speakGateNoteSpoke = import('./speak-gate.js').then((m) => (typeof m?.noteSpoke === 'function' ? m.noteSpoke : null)).catch(() => null);
+const recallRingNote = import('../media/recall-ring.js').then((m) => (typeof m?.noteOutbound === 'function' ? m.noteOutbound : null)).catch(() => null);
+const GROUP_MEMBERS_FILE = () => process.env.QQBOT_ROSTER_FILE || 'D:/本低deep/QQ群数据/成员.json';
+let _memberAlias = { key: '', map: new Map() };
+function memberAliasOf(openid) {
+    const id = String(openid ?? '').trim();
+    if (!id) return '';
+    try {
+        const file = GROUP_MEMBERS_FILE();
+        const st = statSync(file);
+        const key = `${file}|${st.mtimeMs}`;      
+        if (_memberAlias.key !== key) {
+            const j = JSON.parse(readFileSync(file, 'utf8'));
+            const map = new Map();
+            for (const [k, v] of Object.entries(j?.members ?? {})) {
+                const name = String(v?.call || v?.nick || '').trim();
+                if (k && name) map.set(String(k), name);
+            }
+            _memberAlias = { key, map };
+        }
+        return _memberAlias.map.get(id) ?? '';
+    } catch { return ''; }
+}
+const THINK_DBG = process.env.QQBOT_THINK_DBG || 'D:/本低deep/QQ群数据/think-保底日志.jsonl';
+const PROACTIVE_SKIP = '[[SKIP]]';
+const PROFILE_TELL = /(游戏\s*ID|游戏名(?:字)?\s*是|群名片|进群时间|群内称呼|档案里|资料库里)/i;
+export function refPrefixLine(ref) {
+    if (process.env.QQBOT_REF_PREFIX !== '1') return '';
+    const who = typeof ref === 'string'
+        ? ''                                            
+        : (memberAliasOf(ref?.senderId) || String(ref?.senderName ?? '').trim());
+    const cleanWho = String(who)
+        .replace(/<qqbot-at-user[^>]*\/?>/g, '')
+        .replace(/<@[0-9A-Fa-f]+>?/g, '')
+        .replace(/\s+/g, ' ').trim();
+    return `回「${(cleanWho || '上一条').slice(0, 18)}」：`;
+}
+
+function proactiveGate(record, text, pctx) {
+    const map = globalThis.__qqProactive;
+    const info = map instanceof Map && record !== undefined && record !== null && sessionIdOf(record) !== undefined
+        ? map.get(sessionIdOf(record)) : undefined;
+    const t = String(text ?? '').trim();
+    const note = (reason) => {
+        if (info !== undefined) { info.lastReason = reason; info.lastLen = t.length; info.lastHead = t.slice(0, 80); }
+        return reason;
+    };
+    if (isSkipOnly(t)) return note('skip');
+    const byTurn = pctx !== undefined && pctx !== null && pctx !== false;
+    const active = byTurn || isProactiveRecord(record) || info !== undefined;
+    if (!active) return 'pass';
+    if (t === '') return note('empty');
+    const stop = proactiveStopGate({ text: t, proactive: true });
+    if (stop.drop) return note(stop.why);
+    if (PROFILE_TELL.test(t)) return note('profile');
+    if (byTurn) pctx.spoke = true;
+    if (info !== undefined) info.spoke = true;
+    if (record != null && byTurn !== true) markProactiveSpoke(record);
+    return note('say');
+}
+function dbg(obj) {
+    if (process.env.QQBOT_THINK_DBG === '0') return;
+    try { appendFileSync(THINK_DBG, JSON.stringify(obj) + '\n', 'utf8'); } catch {  }
+}
+function peerIdOf(record) {
+    const rt = record?.replyTarget;
+    if (rt === undefined || rt === null)
+        return String(record?.sessionKey ?? '');
+    const id = rt.targetId ?? rt.groupId ?? rt.channelId ?? '';
+    return rt.scope ? `${rt.scope}:${id}` : String(id || record?.sessionKey || '');
+}
+export { parseStreamFrame } from "./events.js";
+const SILENT_TURN_ERROR_CODES = new Set(['STREAM_CLOSED']);
+const TURN_ERROR_NOTICE_COOLDOWN_MS = 30 * 60 * 1000;
+const turnErrorNoticeAt = new Map();
+const PROACTIVE_BLOCK_HINT_COOLDOWN_MS = 10 * 60 * 1000;
+const proactiveBlockHintAt = new Map();
+function normSentSegment(t) {
+    return String(t).replace(/<qqbot-at-user[^>]*\/?>/gi, '').replace(/<@!?[^>]+>/g, '').replace(/@\S+/g, '').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+}
+export class OutboundRouter {
+    buffers = new Map();
+    toolCalls = new Map();
+    toolCountBySession = new Map();
+    streamAttempts = new Map();
+    presentedFiles = new Map();
+    presentedCalls = new Map();
+    pendingText = new Map();
+    sentThisTurn = new Map();
+    sentSegments = new Map();
+    currentTurns = new Map();
+    proactiveTurns = new Map();
+    manager;
+    bot;
+    config;
+    logger;
+    toolsRegistry;
+    deliverer;
+    tracker;
+    constructor(manager, bot, config, logger, tracker, toolsRegistry, deliverer) {
+        this.manager = manager;
+        this.bot = wrapBot(bot, logger);
+        this.config = config;
+        this.logger = logger;
+        this.tracker = tracker;
+        this.toolsRegistry = toolsRegistry;
+        this.deliverer = deliverer;
+    }
+    route(session, raw) {
+        const sessionId = session.header.id;
+        if (raw.type === 'turn/start') {
+            const turn = eventTurn(raw.data);
+            if (turn !== undefined) this.currentTurns.set(sessionId, turn);
+            if (this.tracker.begin(sessionId, eventTurn(raw.data)))
+                this.resetTurnState(sessionId);
+            return;
+        }
+        if (raw.type === 'user/message') {
+            this.noteUserMessage(sessionId, raw.data);
+            this.tracker.note(sessionId, raw.data);
+            return;
+        }
+        if (!this.tracker.isCurrent(sessionId, raw.type, eventTurn(raw.data)))
+            return;
+        const event = parseEvent(raw);
+        if (event === undefined)
+            return;
+        const plan = this.tracker.planFor(sessionId);
+        if (event.type === 'turn/end') {
+            const turn = eventTurn(raw.data);
+            const pctx = this.proactiveContextOf(sessionId, turn);
+            this.tracker.end(sessionId);
+            this.finishTurn(sessionId, event, plan, pctx);
+            this.forgetTurn(sessionId, turn);
+            return;
+        }
+        if (plan === undefined)
+            return;
+        const record = this.manager.findBySessionId(sessionId);
+        const pctx = this.proactiveContextOf(sessionId, eventTurn(raw.data));
+        switch (event.type) {
+            case 'assistant/chunk':
+                this.appendChunk(sessionId, plan, event.text);
+                break;
+            case 'assistant/message':
+                this.onMessage(sessionId, plan, event, pctx);
+                break;
+            case 'tool/call':
+                if (record !== undefined)
+                    this.onToolCall(session.header.id, event);
+                break;
+            case 'tool/result':
+                if (record !== undefined)
+                    this.onToolResult(record, plan, event);
+                break;
+            case 'deliverables/presented':
+                this.onPresented(sessionId, event);
+                break;
+        }
+    }
+    noteUserMessage(sessionId, data) {
+        const turn = this.currentTurns.get(sessionId);
+        const src = data?.source;
+        if (isProactivePromptSource(src)) {
+            if (turn !== undefined) {
+                const prev = this.proactiveTurns.get(sessionId);
+                this.proactiveTurns.set(sessionId, prev && prev.turn === turn ? prev : { turn, targetId: '', spoke: false });
+            }
+            return;
+        }
+        if (src && src.kind === 'user' && turn !== undefined) {
+            const cur = this.proactiveTurns.get(sessionId);
+            if (cur && cur.turn === turn) this.proactiveTurns.delete(sessionId);
+        }
+    }
+    proactiveContextOf(sessionId, turn) {
+        const cur = this.proactiveTurns.get(sessionId);
+        if (!cur) return undefined;
+        if (turn !== undefined && Number(turn) !== cur.turn) return undefined;
+        return cur;
+    }
+    forgetTurn(sessionId, turn) {
+        const cur = this.proactiveTurns.get(sessionId);
+        if (cur && (turn === undefined || cur.turn === Number(turn))) this.proactiveTurns.delete(sessionId);
+        if (turn !== undefined && this.currentTurns.get(sessionId) === Number(turn)) this.currentTurns.delete(sessionId);
+    }
+    routeStreamFrame(agentId, delta) {
+        if (delta.kind === 'attempt-start') {
+            this.streamAttempts.set(agentId, delta.attemptId);
+            this.buffers.get(agentId)?.reset();
+            return;
+        }
+        const current = this.streamAttempts.get(agentId);
+        if (current === undefined) {
+            this.streamAttempts.set(agentId, delta.attemptId);
+        }
+        else if (current !== delta.attemptId) {
+            return;
+        }
+        const existing = this.buffers.get(agentId);
+        if (existing !== undefined) {
+            existing.append(delta.text);
+            return;
+        }
+        const plan = this.tracker.planFor(agentId);
+        if (plan === undefined)
+            return;
+        this.appendChunk(agentId, plan, delta.text);
+    }
+    appendChunk(sessionId, plan, text) {
+        let buffer = this.buffers.get(sessionId);
+        if (buffer === undefined) {
+            buffer = new OutboundBuffer(plan.target, this.bot, this.config.textChunkLimit, this.logger, this.shouldStream(plan));
+            this.buffers.set(sessionId, buffer);
+        }
+        buffer.append(text);
+    }
+    shouldStream(plan) {
+        return !plan.proactive
+            && this.config.streaming
+            && plan.target.scope === 'c2c'
+            && !!plan.target.msgId;
+    }
+    resetTurnState(sessionId) {
+        this.buffers.get(sessionId)?.cancel();
+        this.buffers.delete(sessionId);
+        this.streamAttempts.delete(sessionId);
+        this.presentedFiles.delete(sessionId);
+        this.presentedCalls.delete(sessionId);
+        this.sentSegments.delete(sessionId);
+        this.sentThisTurn.delete(sessionId);
+        this.toolCountBySession.delete(sessionId);
+        this.proactiveTurns.delete(sessionId);
+    }
+    onMessage(sessionId, plan, event, pctx) {
+        const record = this.manager.findBySessionId(sessionId);
+        const buffer = this.buffers.get(sessionId);
+        if (buffer !== undefined && buffer.text.trim()) {
+            if (buffer.writer === null || buffer.writer === undefined) {
+                const cleaned = stripMetaNarration(buffer.text);
+                buffer.cancel();
+                this.buffers.delete(sessionId);
+                const gate = proactiveGate(record, cleaned, pctx);
+                if (gate === 'skip') { this.swallowSkip(record, cleaned); return; }
+                if (gate === 'profile') { this.swallow(record, 'profile-body', cleaned); return; }
+                if (isStopGateReason(gate)) { this.swallow(record, gate, cleaned); return; }
+                if (cleaned.trim()) void this.send(record, cleaned, 'sendMarkdown', plan.target, pctx);
+                return;
+            }
+            this.trackText(sessionId, buffer.flush());
+            this.buffers.delete(sessionId);
+            return;
+        }
+        const textParts = [];
+        for (const block of event.content) {
+            if (block.type === 'text' && block.text) {
+                const clean = stripMetaNarration(block.text);
+                if (clean.trim())
+                    textParts.push(clean);
+            }
+        }
+        const fullText = textParts.join('\n');
+        let body = fullText;
+        if (!body.trim() && (pctx !== undefined || isProactiveRecord(record)) && String(process.env.QQBOT_PROACTIVE_ANALYSIS_FALLBACK ?? '0').trim() === '1') {
+            const fallback = proactiveFallbackText({ finalText: '', analysisText: analysisBlocksText(event.content) });
+            if (fallback) {
+                body = fallback;
+                try { dbg({ at: new Date().toISOString(), tag: 'proactive-fallback', len: body.length, head: body.slice(0, 80) }); }
+                catch {  }
+            }
+        }
+        if (!body.trim())
+            return;
+        const gate2 = proactiveGate(record, body, pctx);
+        if (gate2 === 'skip') { this.swallowSkip(record, body); this.buffers.delete(sessionId); return; }
+        if (gate2 === 'profile') { this.swallow(record, 'profile-body', body); this.buffers.delete(sessionId); return; }
+        if (isStopGateReason(gate2)) { this.swallow(record, gate2, body); this.buffers.delete(sessionId); return; }
+        this.trackText(sessionId, this.send(record, body, 'sendMarkdown', plan.target, pctx));
+        this.buffers.delete(sessionId);
+    }
+    trackText(sessionId, task) {
+        this.pendingText.set(sessionId, task.catch(() => { }));
+    }
+    onToolCall(sessionId, event) {
+        this.toolCalls.set(event.callId, { name: event.name, args: event.arguments });
+        try { this.toolCountBySession.set(sessionId, (this.toolCountBySession.get(sessionId) ?? 0) + 1); } catch {  }
+    }
+    markNumbers(record, text, tag) {
+        try {
+            const sessionId = record?.sessionId;
+            const toolCount = sessionId === undefined ? 0 : (this.toolCountBySession.get(sessionId) ?? 0);
+            const hit = peekInjectedTextByKey(peerIdOf(record));
+            const fresh = hit && Date.now() - Number(hit.at ?? 0) < 10 * 60_000 ? String(hit.text ?? '') : '';
+            const tokens = ungroundedClaims({ text, injected: fresh });
+            noteNumMark({
+                peer: peerIdOf(record),
+                scope: record?.replyTarget?.scope,
+                toolCount,
+                tokens,
+                text,
+                injectedLen: fresh.length,
+                tag,
+                logger: this.logger,
+            });
+        } catch {  }
+    }
+    onToolResult(record, plan, event) {
+        const call = this.toolCalls.get(event.callId);
+        this.toolCalls.delete(event.callId);
+        if (call === undefined)
+            return;
+        if (event.error === undefined && !event.isError && !this.config.showToolResults)
+            return;
+        const text = formatToolResult(call.name, call.args, event.raw, this.toolsRegistry, agentOf(record));
+        if (!text)
+            return;
+        void this.send(record, text, 'sendToolResult', plan.target);
+    }
+    onPresented(sessionId, event) {
+        if (this.config.sendFile?.sendPresentedFiles === false)
+            return;
+        let calls = this.presentedCalls.get(sessionId);
+        if (calls === undefined) {
+            calls = new Set();
+            this.presentedCalls.set(sessionId, calls);
+        }
+        if (calls.has(event.callId))
+            return;
+        calls.add(event.callId);
+        const files = this.presentedFiles.get(sessionId) ?? [];
+        files.push(...event.files);
+        this.presentedFiles.set(sessionId, files);
+    }
+    finishTurn(sessionId, event, plan, pctx) {
+        const record = this.manager.findBySessionId(sessionId);
+        const buffer = this.buffers.get(sessionId);
+        let flushTask = Promise.resolve();
+        if (buffer !== undefined) {
+            if (buffer.text.trim()) {
+                if (buffer.writer === null || buffer.writer === undefined) {
+                    const cleaned = stripMetaNarration(buffer.text);
+                    buffer.cancel();
+                    if (cleaned.trim()) {
+                        const gate = proactiveGate(record, cleaned, pctx);
+                        if (gate === 'skip') this.swallowSkip(record, cleaned);
+                        else if (gate === 'profile') this.swallow(record, 'profile-body', cleaned);
+                        else if (isStopGateReason(gate)) this.swallow(record, gate, cleaned);
+                        else flushTask = this.send(record, cleaned, 'sendMarkdown', plan.target, pctx);
+                    }
+                }
+                else {
+                    flushTask = buffer.flush();
+                }
+            }
+            else {
+                buffer.cancel();
+            }
+            this.buffers.delete(sessionId);
+        }
+        this.streamAttempts.delete(sessionId);
+        this.toolCountBySession.delete(sessionId);
+        this.sentThisTurn.delete(sessionId);
+        this.sentSegments.delete(sessionId);
+        const files = this.presentedFiles.get(sessionId) ?? [];
+        this.presentedFiles.delete(sessionId);
+        this.presentedCalls.delete(sessionId);
+        const pending = this.pendingText.get(sessionId) ?? Promise.resolve();
+        this.pendingText.delete(sessionId);
+        const failure = extractTurnError(event.reason);
+        const archived = failure?.code === 'TURN_BLOCKED' && this.sessionArchived(sessionId);
+        void (async () => {
+            await Promise.all([flushTask, pending]);
+            if (plan !== undefined && failure !== undefined && !SILENT_TURN_ERROR_CODES.has(failure.code)) {
+                const peer = peerIdOf(record);
+                const nowMs = Date.now();
+                const lastAt = turnErrorNoticeAt.get(peer) ?? 0;
+                if (nowMs - lastAt >= TURN_ERROR_NOTICE_COOLDOWN_MS) {
+                    turnErrorNoticeAt.set(peer, nowMs);
+                    await this.send(record, turnFailureNotice(failure, archived), 'sendTurnEndError', plan.target);
+                }
+                else {
+                    this.logger.info(`im-qqbot: 轮次错误静默 ${failure.code} peer=${peer} 距上次 ${Math.round((nowMs - lastAt) / 60000)}min`);
+                }
+            }
+            if (files.length > 0 && this.deliverer !== undefined && plan !== undefined) {
+                await this.deliverer.deliver(plan.target, files);
+            }
+            this.logger.debug(`im-qqbot: turn/end sessionId=${sessionId}`);
+        })();
+    }
+    swallow(record, rule, text, opts = {}) {
+        const why = String(opts?.why || 'guard');
+        const preview = String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, 24);
+        const detail = opts?.detail ? ` ${opts.detail}` : '';
+        this.logger.info(`im-qqbot: 出站闸吞条 rule=${rule} why=${why}${detail} text=${preview}`);
+        logSwallowed({ peerId: peerIdOf(record), rule, why, text });
+        try { traceInbound({ ev: 'skip', gid: peerIdOf(record), rule, why, m: opts?.m === true, n: String(text ?? '').length }); } catch {  }
+    }
+    swallowSkip(record, text) {
+        const g = guardOutbound(text);
+        this.swallow(record, g.drop ? g.rule : 'skip', text);
+    }
+    async send(record, text, tag, target, pctx) {
+        const rt = target ?? record?.replyTarget;
+        let dedupSid = '';
+        try {
+            const key = String(text ?? '').trim();
+            const sid = record?.sessionId;
+            if (sid) dedupSid = String(sid);
+            if (key && sid) {
+                if (this.sentThisTurn.get(sid) === key) {
+                    this.logger?.info?.(`[dedup] 同轮重复正文已丢 session=${String(sid).slice(-8)} len=${key.length} tag=${tag}`);
+                    return;
+                }
+                this.sentThisTurn.set(sid, key);
+            }
+        } catch {  }
+        try {
+            const before = String(text ?? '');
+            const after = before
+                .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[已隐藏]')
+                .replace(/\b(Bearer\s+)[A-Za-z0-9._-]{12,}\b/g, '$1[已隐藏]')
+                .replace(/\b(token=)[^\s&]{8,}/gi, '$1[已隐藏]')
+                .replace(/\b(password|passwd|pwd)=([^\s&]{4,})/gi, '$1=[已隐藏]')
+                .replace(/\b(ghp|gho|ghs)_[A-Za-z0-9]{20,}\b/g, '[已隐藏]');
+            if (after !== before) {
+                text = after;
+                this.logger?.warn?.('[脱敏] 出站命中敏感片段，已打码');
+            }
+        } catch {  }
+        if (tag === 'sendMarkdown') this.markNumbers(record, text, tag);
+        try {
+            const guarded = consumeImgGuard(record?.sessionId);
+            if (guarded.hit) {
+                this.logger.info(`[img-guard] outbound suppressed session=${sessionIdOf(record)} tag=${tag} (${guarded.why})`);
+                return;
+            }
+        } catch {  }
+        let think = null;
+        const fromRecord = takeThinkStart(record);
+        if (fromRecord) {
+            think = fromRecord;
+        } else {
+            const fromFloor = takeThinkFloor(record?.sessionId);
+            if (fromFloor !== undefined) think = fromFloor;
+        }
+        if (tag === 'sendMarkdown' && think) {
+            const explicit = process.env.QQBOT_THINK_MIN_MS;
+            const hasExplicit = explicit !== undefined && String(explicit).trim() !== '';
+            const rawFloor = hasExplicit ? Number(explicit) : Number(think.floor);
+            const floor = Number.isFinite(rawFloor) && rawFloor >= 0 ? rawFloor : 0;
+            const left = floor - (Date.now() - think.at);
+            dbg({ at: new Date().toISOString(), tag, floor, left, src: hasThinkStartedAt(record) ? 'record' : 'global' });
+            if (left > 0) {
+                this.logger.info(`im-qqbot: think floor +${left}ms (${floor}ms)`);
+                await sleep(left);
+            }
+        } else if (tag === 'sendMarkdown') {
+            dbg({ at: new Date().toISOString(), tag, floor: null, left: null, src: 'none' });
+        }
+        if (tag === 'sendMarkdown') {
+            const noAt = stripStrayAt(text);
+            if (noAt !== text) {
+                this.logger.info('im-qqbot: 出站游离 @ 已清理');
+                text = noAt;
+            }
+            const gate = guardOutbound(text);
+            if (gate.drop) {
+                this.swallow(record, gate.rule, text);
+                return;
+            }
+            if (typeof gate.text === 'string' && gate.text !== text) {
+                this.logger.info('im-qqbot: 出站哨兵已剥离（正文保留）');
+                text = gate.text;
+            }
+        }
+        let outText = text;
+        if (tag === 'sendMarkdown') {
+            try {
+                const scrubbed = scrubAiTells(text);
+                if (scrubbed.hits.length > 0) {
+                    this.logger.info(`im-qqbot: anti-ai 兜底命中 ${scrubbed.hits.join(' / ')}`);
+                    outText = scrubbed.text || text;
+                }
+            }
+            catch {  }
+        }
+        const mentioned = tag === 'sendMarkdown' ? resolveMentions(outText) : { text: outText, ids: [] };
+        if (tag === 'sendMarkdown' && pctx) {
+            if (!String(pctx.targetId || '')) {
+                const one = proactiveMentionTarget(mentioned.ids);
+                if (one) { pctx.targetId = one; this.logger.info(`im-qqbot: 主动轮单 @ 记名单 ${String(one).slice(-8)}`); }
+            }
+        } else if (tag === 'sendMarkdown' && isProactiveRecord(record)) {
+            const one = rememberProactiveTarget(record, mentioned.ids);
+            if (one) this.logger.info(`im-qqbot: 主动轮单 @ 记名单 ${String(one).slice(-8)}`);
+        }
+        if (tag === 'sendMarkdown') mentioned.text = stripStrayAt(mentioned.text);
+        if (tag === 'sendMarkdown' && rt?.scope === 'group') {
+            const staleLimit = Number(process.env.QQBOT_STALE_SKIP ?? 5);
+            const stale = staleLimit > 0 ? staleCount(rt.targetId) : 0;
+            clearTrigger(rt.targetId);
+            const __mentionAt = Number(record?.__lastMentionAt ?? 0);
+            const __turnAt = Number(record?.__turnStartedAt ?? 0);
+            const __isMentionTurn = __turnAt > 0 && __mentionAt > 0 && __mentionAt >= __turnAt;
+            if (staleLimit > 0 && stale >= staleLimit && __isMentionTurn) {
+                this.logger.info(`im-qqbot: 出站过时但本轮被直接 @ ⇒ 豁免 stale-skip（到货 ${stale} 条，阈值 ${staleLimit}）`);
+            }
+            if (staleLimit > 0 && stale >= staleLimit && !__isMentionTurn) {
+                this.logger.info(`im-qqbot: 出站过时（放行后又到 ${stale} 条，阈值 ${staleLimit}，本轮被@=${__isMentionTurn}）⇒ 整条丢弃`);
+                this.swallow(record, `stale-skip ${stale}`, mentioned.text, { why: 'stale', m: __isMentionTurn, detail: `limit=${staleLimit} mentioned=${__isMentionTurn}` });
+                return;
+            }
+        }
+        const planFree = tag === 'sendMarkdown' ? stripMetaPlan(mentioned.text) : mentioned.text;
+        if (tag === 'sendMarkdown' && mentioned.text.trim() && !planFree) {
+            this.logger.info('im-qqbot: 出站全是内心戏/计划行 ⇒ 整条丢弃');
+            try { this.swallow(record, 'meta-plan', mentioned.text, { why: 'meta-plan' }); } catch {  }
+        }
+        const rawHuman = tag === 'sendMarkdown' ? splitForHuman(planFree) : [mentioned.text];
+        const human = [];
+        if (tag === 'sendMarkdown') {
+            for (const seg of rawHuman) {
+                const segGate = guardOutbound(seg);
+                if (segGate.drop)
+                    this.swallow(record, segGate.rule, seg);
+                else
+                    human.push(typeof segGate.text === 'string' ? segGate.text : seg);
+            }
+        }
+        else {
+            human.push(...rawHuman);
+        }
+        if (tag === 'sendMarkdown' && rawHuman.length > 0 && human.length === 0) {
+            this.logger.info(`im-qqbot: 拆分后 ${rawHuman.length} 段全为纯标点 ⇒ 整条丢弃`);
+        }
+        if (tag === 'sendMarkdown' && human.length > 1) {
+            const seen = new Set(); const kept = [];
+            for (const seg of human) {
+                const k = normSentSegment(seg);
+                if (k.length >= 4 && seen.has(k)) { this.logger.info('im-qqbot: 出站重复段去重 ⇒ 丢弃一段'); try { this.swallow(record, 'dup-seg', seg, { why: 'dedup' }); } catch {} continue; }
+                if (k.length >= 4) seen.add(k); kept.push(seg);
+            }
+            human.length = 0; human.push(...kept);
+        }
+        if (tag === 'sendMarkdown' && dedupSid && human.length > 0) {
+            try {
+                let seen = this.sentSegments.get(dedupSid);
+                if (seen && seen.size > 0) {
+                    const kept = [];
+                    for (const seg of human) {
+                        const k = normSentSegment(seg);
+                        if (k.length >= 4 && seen.has(k)) {
+                            this.logger.info(`[dedup] 同轮跨步骤重复段已丢 session=${dedupSid.slice(-8)} len=${seg.length}`);
+                            try { this.swallow(record, 'dup-cross-step', seg, { why: 'dedup' }); } catch {  }
+                            continue;
+                        }
+                        kept.push(seg);
+                    }
+                    if (kept.length !== human.length) { human.length = 0; human.push(...kept); }
+                }
+                if (!seen) { seen = new Set(); this.sentSegments.set(dedupSid, seen); }
+                for (const seg of human) { const k = normSentSegment(seg); if (k.length >= 4) seen.add(k); }
+            } catch {  }
+        }
+        if (mentioned.ids.length > 0) this.logger.info(`im-qqbot: 出站 @ ${mentioned.ids.length} 人`);
+        let quotedOnce = false;
+        segments: for (let i = 0; i < human.length; i++) {
+            const st = readStale(record);
+            if (st) {
+                clearStale(record);
+                if (st.drop === true) {
+                    setStaleAll(record, true);
+                    this.logger.info(`[queue] 丢弃 stale 出站 group=${String(sessionIdOf(record) ?? '').slice(-8)} 回「${st.excerpt ?? ''}」`);
+                } else {
+                    this.logger.info(`[queue] stale 出站照发(log-only) 回「${st.excerpt ?? ''}」`);
+                    setRefPrefix(record, { senderId: st.senderId ?? '', senderName: st.senderName ?? '' });
+                }
+            }
+            if (staleAllOf(record)) continue;
+            const __refPrefix = readRefPrefix(record);
+            if (i === 0 && __refPrefix && !/^回「/.test(String(human[i] ?? ''))) {
+                human[i] = refPrefixLine(__refPrefix) + human[i];
+                clearRefPrefix(record);
+            }
+            if (i > 0 || tag === 'sendMarkdown') {
+                await sleep(humanizeDelayMs(i, human.length));
+            }
+            const chunks = chunkMarkdownText(human[i], this.config.textChunkLimit);
+            let delivered = false;
+            for (let ci = 0; ci < chunks.length; ci++) {
+                const chunk = chunks[ci];
+                let text = chunk;
+                if (pctx || isProactiveRecord(record)) {
+                    const keepId = String((pctx ? pctx.targetId : proactiveTargetIdOf(record)) || '');
+                    text = text.replace(/<qqbot-at-user[^>]*\/?>/gi, (m) => {
+                        if (!keepId) return '';
+                        const idm = /id\s*=\s*"([^"]+)"/i.exec(m) || /id\s*=\s*'([^']+)'/i.exec(m);
+                        return idm && idm[1] === keepId ? m : '';
+                    });
+                    text = text.replace(/<qqbot-at-everyone[^>]*\/?>/gi, '');
+                }
+                if (String(process.env.QQBOT_AT_ALL ?? '0').trim() !== '1') {
+                    text = text.replace(/<qqbot-at-everyone[^>]*\/?>/gi, '');
+                }
+                if (text !== chunk) {
+                    text = text.replace(/[ \t]{2,}/g, ' ').replace(/^[ \t]+/gm, '').trim();
+                    if (!text) continue;   
+                }
+                if (/^\s*(❌|⚠️\s*工具)|CodeRunFail|工具\s*`?\w+`?\s*执行失败|\bMODULE_NOT_FOUND\b|\bTypeError\b.*\bat\s+\S+\s+\(/.test(text)
+                    ) {
+                    try { traceInbound({ ev: 'skip', gid: record?.replyTarget?.targetId, rule: 'err-leak-drop', why: 'err-leak', n: String(chunk ?? '').length }); } catch {  }
+                    continue;
+                }
+                try {
+                    const __qreq = !quotedOnce;
+                    const followChunk = i > 0 || ci > 0;
+                    let sent = await this.bot.sendMarkdown(rt, text, followChunk ? { quote: false, continuation: true } : (quotedOnce ? { quote: false } : undefined));
+                    quotedOnce = true;
+                    try {
+                        layerTrace('quote', peerIdOf(record), __qreq ? 'ref' : 'plain', {
+                            scope: rt?.scope,
+                            short: `seg=${sentCountOf(record) + 1} gid=${String(rt?.targetId ?? '').slice(-8)}`,
+                        });
+                    } catch {  }
+                    delivered = true;
+                    try {
+                        const sentId = String(sent?.id ?? '');
+                        if (sentId) {
+                            const note = await recallRingNote;
+                            note?.({
+                                scope: rt.scope,
+                                targetId: rt.targetId ?? rt.groupId,
+                                msgId: sentId,
+                                text: String(text),
+                            });
+                        }
+                    }
+                    catch {  }
+                }
+                catch (err) {
+                    const deg = err && typeof err === 'object' && err.degradeReason ? String(err.degradeReason) : '';
+                    const blocked = !!(err && typeof err === 'object' && err.proactiveBlocked === true);
+                    const errClass = err && typeof err === 'object' && err.errClass ? String(err.errClass) : '';
+                    const actionHint = err && typeof err === 'object' && err.actionHint ? String(err.actionHint) : '';
+                    this.logger.error(`im-qqbot: ${tag} failed: ${err instanceof Error ? err.message : String(err)}${deg ? ` degradeReason=${deg}` : ''}${errClass ? ` class=${errClass}` : ''}${blocked ? ' (proactive-blocked)' : ''}`);
+                    if (blocked) {
+                        const left = human.length - i;
+                        const why = deg || 'proactive-blocked';
+                        try { traceInbound({ ev: 'degrade', scope: rt?.scope, gid: rt?.targetId, why, n: left }); } catch {  }
+                        try { layerTrace('degrade', `${rt?.scope ?? ''}:${rt?.targetId ?? ''}`, 'drop', { scope: rt?.scope, short: `why=${why} droppedSegments=${left} text=${deg ? 'passive-expired' : 'proactive-blocked'} class=proactive-blocked` }); } catch {  }
+                        const peerKey = `${rt?.scope ?? ''}:${rt?.targetId ?? rt?.groupId ?? ''}`;
+                        const nowMs = Date.now();
+                        const lastHintAt = proactiveBlockHintAt.get(peerKey) ?? 0;
+                        const cooling = lastHintAt > 0 && nowMs - lastHintAt < PROACTIVE_BLOCK_HINT_COOLDOWN_MS;
+                        if (!cooling) {
+                            proactiveBlockHintAt.set(peerKey, nowMs);
+                            if (proactiveBlockHintAt.size > 200) { for (const [k, v] of proactiveBlockHintAt) { if (nowMs - v > PROACTIVE_BLOCK_HINT_COOLDOWN_MS) proactiveBlockHintAt.delete(k); } }
+                            this.logger.warn(`[degrade] ${why}：平台拒绝主动消息（配置类，不自动重试），剩余 ${left} 段不再徒劳调用（已发段照常记账）；${actionHint || '请群主在群机器人资料卡打开「机器人主动在群聊内发言」开关。'}`);
+                        } else {
+                            this.logger.info(`[degrade] ${why}：平台拒绝主动消息（配置类，不重试），剩余 ${left} 段跳过；同类可操作提示 ${Math.round((nowMs - lastHintAt) / 1000)}s 前已给过（冷却 ${Math.round(PROACTIVE_BLOCK_HINT_COOLDOWN_MS / 1000)}s，不重复刷）`);
+                        }
+                        break segments;
+                    }
+                }
+            }
+            if (delivered && tag === 'sendMarkdown') {
+                try { traceInbound({ ev: 'send', gid: rt?.targetId, n: human.length }); } catch {  }
+                try { if (record !== undefined) bumpSentCount(record); } catch {  }
+                try { if (record !== undefined) noteLastSay(record, human[i], Date.now()); } catch {  }
+                try {
+                    botLine({ peerId: rt?.scope ? `${rt.scope}:${rt.targetId ?? rt.groupId ?? ''}` : record?.sessionKey, text: String(human[i]).replace(/<qqbot-at-user id="([A-Fa-f0-9]{16,})"\s*\/>/g, '@$1') });
+                }
+                catch {  }
+                try {
+                    if (rt?.scope === 'group') {
+                        const note = await speakGateNoteSpoke;
+                        note?.(rt.targetId ?? rt.groupId);
+                    }
+                }
+                catch {  }
+                try { settleOwe(String(human[i] ?? '')); } catch {  }
+                try {
+                    logShape({
+                        senderId: record?.senderId,
+                        scope: rt?.scope,
+                        text: String(human[i] ?? ''),
+                    });
+                } catch {  }
+                try { noteCandidate(String(human[i] ?? '')); } catch {  }
+            }
+        }
+    }
+    sessionArchived(sessionId) {
+        return this.manager.isSessionArchived?.(sessionId) === true;
+    }
+}
+function eventTurn(data) {
+    return Number.isSafeInteger(data.turn) ? data.turn : undefined;
+}
+function turnFailureNotice(failure, archived) {
+    if (failure.code === 'TURN_BLOCKED') {
+        return archived
+            ? ARCHIVED_SESSION_NOTICE
+            : '⚠️ 这一轮没有处理成功，请重新发一次。\n'
+                + '如果一直这样，可以在 DSH 里查看这条对话的状态。';
+    }
+    return `⚠️ 本轮异常结束\n\`${failure.code}\`: ${failure.message}`;
+}
+export function createTurnTracker(manager, config, logger, inputs = new QqInputRegistry()) {
+    return new TurnTracker(manager, inputs, { externalTurns: config.proactiveDelivery?.externalTurns ?? 'c2c' }, logger);
+}
+export function createOutboundHandler(manager, bot, config, logger, toolsRegistry, deliverer, tracker) {
+    const turns = tracker ?? createTurnTracker(manager, config, logger);
+    const router = new OutboundRouter(manager, bot, config, logger, turns, toolsRegistry, deliverer);
+    return {
+        routeSessionEvent: (session, event) => router.route(session, event),
+        routeStreamFrame: (agentId, delta) => router.routeStreamFrame(agentId, delta),
+    };
+}
+//# sourceMappingURL=outbound.js.map
